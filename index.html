@@ -1,0 +1,939 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Liquid Glass</title>
+<style>
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;overflow:hidden;background:#19a7e8;color:#fff;font-family:system-ui,sans-serif;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+canvas#c{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;display:block;touch-action:none}
+#gear{position:fixed;top:14px;right:14px;padding:11px 18px;border-radius:99px;border:1px solid rgba(255,255,255,.35);background:rgba(255,255,255,.14);-webkit-backdrop-filter:blur(14px) saturate(1.4);backdrop-filter:blur(14px) saturate(1.4);color:#fff;font:600 14px system-ui}
+#panel{position:fixed;top:64px;right:14px;width:min(86vw,300px);max-height:74vh;overflow:auto;padding:14px;border-radius:22px;background:rgba(14,22,50,.7);-webkit-backdrop-filter:blur(22px) saturate(1.5);backdrop-filter:blur(22px) saturate(1.5);border:1px solid rgba(255,255,255,.18);display:none}
+#panel label{display:grid;grid-template-columns:1fr auto;gap:2px 8px;font-size:13px;margin-bottom:10px}
+#panel input[type=range]{grid-column:1/3;width:100%}
+#panel input[type=file]{grid-column:1/3;font-size:12px;color:#fff}
+#panel input[type=color]{width:44px;height:26px;border:0;padding:0;background:none}
+#panel h4{font-size:12px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;opacity:.65;margin:6px 0 8px}
+#panel button{width:100%;padding:10px;border-radius:12px;border:0;background:rgba(255,255,255,.18);color:#fff;font:600 14px system-ui}
+#q{position:fixed;display:none;border:0;outline:0;background:transparent;color:#fff;font:500 16px system-ui,sans-serif;height:40px;-webkit-user-select:text;user-select:text}
+#q::placeholder{color:rgba(255,255,255,.9)}
+</style></head><body>
+<canvas id="c"></canvas><div id="sab" style="position:fixed;visibility:hidden;padding-bottom:env(safe-area-inset-bottom)"></div>
+<input id="q" type="search" placeholder="Tìm kiếm" aria-label="Tìm kiếm" autocomplete="off" enterkeyhint="search">
+<button id="gear">Tùy chỉnh</button>
+<div id="panel"></div>
+<script>
+const VS=`attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}`;
+const HDR=`precision highp float;`;
+
+// ===== PASS 1: scene = nền (parallax) + 2 trang trượt -> FBO =====
+// f liên tục: trang floor(f) trượt sang trái, trang ceil(f) trượt vào từ phải.
+// Nền mỗi trang là gradient sóng tính bằng shader, trượt chậm hơn nội dung (uPar).
+const FS1=HDR+`
+uniform vec2 uRes;uniform float uTime,uUseWall,uWallA,uBg,uFr,uNB,uPar,uSA,uSB,uDim;
+uniform vec3 uA0,uA1,uA2,uA3,uA4,uB0,uB1,uB2,uB3,uB4;
+uniform sampler2D uTexA,uTexB,uWall;
+vec3 bgc(vec2 uv,vec3 c0,vec3 c1,vec3 c2,vec3 c3,vec3 c4){
+  float t=uTime*.25;
+  float w=.06*sin(uv.x*5.+t)+.05*sin(uv.y*4.-t*1.3);
+  float k=uv.x*.75+uv.y*.55+w;
+  vec3 c=mix(c0,c1,smoothstep(0.,.45,k));
+  c=mix(c,c2,smoothstep(.4,.8,k));
+  c=mix(c,c3,smoothstep(.65,1.,k));
+  c=mix(c,c4,smoothstep(.95,1.3,k));
+  c+=.045*sin(uv.x*14.+uv.y*9.+t*2.);
+  if(uUseWall>.5){float sa=uRes.x/uRes.y;vec2 kk=sa>uWallA?vec2(1.,uWallA/sa):vec2(sa/uWallA,1.);
+    c=texture2D(uWall,(uv-.5)*kk+.5).rgb;}
+  return c*uBg;}
+void main(){
+  vec2 uv=gl_FragCoord.xy/uRes;float fr=uFr;vec3 c;
+  if(uNB<.5||uv.x<1.-fr){
+    c=bgc(vec2(uv.x+uPar*fr,uv.y),uA0,uA1,uA2,uA3,uA4);
+    vec2 q=(vec2(uv.x+fr,uv.y)-.5)/uSA+.5;
+    vec4 tx=texture2D(uTexA,q);
+    float m=step(0.,q.x)*step(q.x,1.)*step(0.,q.y)*step(q.y,1.);
+    c=c*(1.-tx.a*m)+tx.rgb*m;            // texture premultiplied
+    c*=1.-uDim*fr;
+  }else{
+    c=bgc(vec2(uv.x-uPar*(1.-fr),uv.y),uB0,uB1,uB2,uB3,uB4);
+    vec2 q=(vec2(uv.x-(1.-fr),uv.y)-.5)/uSB+.5;
+    vec4 tx=texture2D(uTexB,q);
+    float m=step(0.,q.x)*step(q.x,1.)*step(0.,q.y)*step(q.y,1.);
+    c=c*(1.-tx.a*m)+tx.rgb*m;
+  }
+  gl_FragColor=vec4(c,1.);
+}`;
+
+// ===== Blur: dual Kawase (down 1/2 -> down 1/4 -> up 1/2) =====
+const FS2=HDR+`
+uniform sampler2D uSrc;uniform vec2 uTexel,uInv;uniform float uUp;
+vec3 T(vec2 p){return texture2D(uSrc,p).rgb;}
+void main(){
+  vec2 uv=gl_FragCoord.xy*uInv;vec3 c;
+  if(uUp<.5){vec2 o=uTexel;
+    c=(T(uv)*4.+T(uv+vec2(o.x,o.y))+T(uv+vec2(-o.x,o.y))+T(uv+vec2(o.x,-o.y))+T(uv+vec2(-o.x,-o.y)))/8.;
+  }else{vec2 o=uTexel*.5;
+    c=(T(uv+vec2(-2.*o.x,0.))+T(uv+vec2(2.*o.x,0.))+T(uv+vec2(0.,2.*o.y))+T(uv+vec2(0.,-2.*o.y))
+      +2.*(T(uv+vec2(-o.x,o.y))+T(uv+vec2(o.x,o.y))+T(uv+vec2(o.x,-o.y))+T(uv+vec2(-o.x,-o.y))))/12.;
+  }
+  gl_FragColor=vec4(c,1.);
+}`;
+
+// ===== Đo độ sáng nền sau tab bar từ blur b2 (render ra 1x1, mã hoá 16 bit) =====
+const FS4=HDR+`
+uniform sampler2D uBl2;uniform vec4 uRect;
+void main(){
+  float s=0.;
+  for(int i=0;i<8;i++){
+    float u=mix(uRect.x,uRect.y,(float(i)+.5)/8.);
+    s+=dot(texture2D(uBl2,vec2(u,uRect.z)).rgb,vec3(.299,.587,.114));
+    s+=dot(texture2D(uBl2,vec2(u,uRect.w)).rgb,vec3(.299,.587,.114));
+  }
+  float v=clamp(s/16.,0.,1.)*255.;
+  gl_FragColor=vec4(floor(v)/255.,fract(v),0.,1.);
+}`;
+
+// ===== PASS KÍNH: bóng, kính bar, panel UI, núm, kính pill, kính giọt, rồi ICON/CHỮ =====
+const FS3=HDR+`
+uniform vec2 uRes;uniform float uS;
+uniform sampler2D uScn,uBl1,uBl2,uIco;
+uniform vec4 uBar,uPill,uL1,uD0,uD1,uD2;uniform vec3 uDr,uDn;
+uniform float uN,uRefr,uDisp,uBand,uHgt,uIor,uSpec,uLight,uBmid,uTint,uMeta,uShade,uRim;
+uniform float uBarBand,uBarBlur,uPillBr,uLensZoom,uShadow,uP,uLum,uGClip;
+uniform vec2 uTab;
+uniform vec4 uSel,uBase,uAccE;
+uniform vec4 uPn0,uPn1,uPn2,uPn3,uKn0,uKn1,uKn2,uPT;
+uniform vec3 uTc0;
+uniform vec4 uCd[8];
+
+float sdSq(vec2 p,vec2 b,float r,float n){
+  vec2 q=abs(p)-b+r;vec2 m=max(q,0.);
+  return pow(pow(m.x,n)+pow(m.y,n),1./n)+min(max(q.x,q.y),0.)-r;}
+float sdL(vec2 p,vec4 L){return sdSq(p-L.xy,L.zw,min(L.z,L.w),uN);}
+float capD(vec2 p,vec4 L){
+  float r=min(L.z,L.w);vec2 q=abs(p-L.xy)-vec2(L.z-r,L.w-r);
+  return length(max(q,0.))+min(max(q.x,q.y),0.)-r;}
+float fB(vec2 p){return capD(p,uBar);}
+float fP(vec2 p){return capD(p,uPill);}
+float smin(float a,float b,float k){float h=max(k-abs(a-b),0.)/k;return min(a,b)-h*h*h*k/6.;}
+float fG(vec2 p){
+  float k=max(uMeta*uS,1.);
+  float a=sdSq(p-uD0.xy,uD0.zw,uDr.x,uDn.x),b=sdSq(p-uD1.xy,uD1.zw,uDr.y,uDn.y);
+  float c=sdSq(p-uD2.xy,uD2.zw,uDr.z,uDn.z),e=sdL(p,uL1);
+  return smin(smin(a,b,k),smin(c,e,k),k);}
+#define NORM(F,p,d) normalize(vec2(F(p+vec2(1.5*uS,0.))-d,F(p+vec2(0.,1.5*uS))-d)+1e-5)
+float bb(vec2 p,vec4 D){return length(max(abs(p-D.xy)-D.zw,0.));}
+
+// ---------- 4 giọt kính ----------
+vec3 shd(vec3 c,float dn,float df,float sa){
+  float a=exp(-max(dn,0.)/(5.*uS))*.28+exp(-max(df,0.)/(26.*uS))*.26;
+  return mix(c,c*c*.55,clamp(a*sa,0.,.75));}
+
+vec2 gOff;
+vec3 glassD(vec2 pos,float d,vec2 n2,float T){
+  float S=uS;
+  float t=clamp(-d/T,0.,1.),u=1.-t,u3=u*u*u,u4=u3*u;
+  float q=max(1.-u4,1e-3),h=pow(q,.25);
+  float sl=min(u3*pow(q,-.75)*uHgt,3.);
+  vec3 N=normalize(vec3(n2*sl,1.));
+  vec3 R=refract(vec3(0.,0.,-1.),N,1./uIor);
+  vec2 off=R.xy/max(-R.z,.25)*(h*uHgt+1.)*T*uRefr;
+  off*=min(1.,T*uRefr*1.6/max(length(off),1e-4));gOff=off;
+  float bend=clamp(length(off)/T,0.,1.),ds=uDisp*.15*bend;
+  vec2 P=pos/uRes,o=off/uRes;
+  vec3 sh=vec3(texture2D(uScn,P+o*(1.+ds)).r,texture2D(uScn,P+o).g,texture2D(uScn,P+o*(1.-ds)).b);
+  vec3 b1=texture2D(uBl1,P+o).rgb,b2=texture2D(uBl2,P+o).rgb;
+  float wt=smoothstep(.15,.8,t);
+  float w1=min(clamp(uBmid/2.,0.,1.),.6)*wt,w2=min(clamp((uBmid-2.)/4.,0.,1.),.4)*wt;
+  vec3 col=mix(mix(sh,b1,w1),b2,w2);
+  float k=smoothstep(.4,.75,dot(b2,vec3(.299,.587,.114)));
+  col=mix(col,mix(vec3(1.),vec3(0.),k),uTint);
+  vec2 Ld=vec2(cos(uLight),sin(uLight));float lit=dot(n2,Ld);
+  col*=1.-uShade*.24*smoothstep(T*1.5,0.,-d)*max(-lit,0.)*(1.-.5*k);
+  float g=.03+pow(abs(lit),3.)*.97;
+  col+=vec3(smoothstep(1.4*S,0.,-d)*g*uRim);
+  col+=vec3(exp(d/(3.5*S))*.12*(.3+.7*g)*uRim);
+  col=mix(col,vec3(1.),pow(1.-N.z,2.)*.3*uSpec*(1.-.5*k));
+  return col;}
+
+// ---------- Tab bar ----------
+vec3 shdBar(vec3 c,float dn,float df){
+  float a=(1.-smoothstep(-3.*uS,3.*uS,dn))*.14+(1.-smoothstep(-15.*uS,15.*uS,df))*.20;
+  return mix(c,c*c*.6,clamp(a*uShadow,0.,.8));}
+vec3 shdPill(vec3 c,float dn,float df){
+  float p=clamp(uP,0.,1.);
+  float a=((1.-smoothstep(-4.*uS,4.*uS,dn))*.10+(1.-smoothstep(-11.*uS,11.*uS,df))*.22)*p;
+  return mix(c,c*c*.55,clamp(a*uShadow,0.,.8));}
+
+vec2 refrOff(float t,vec2 n2,float T,float mx){
+  float u=1.-t,u3=u*u*u,u4=u3*u,q=max(1.-u4,1e-3),h=pow(q,.25);
+  float sl=min(u3*pow(q,-.75)*uHgt,3.);
+  vec3 N=normalize(vec3(n2*sl,1.));
+  vec3 R=refract(vec3(0.,0.,-1.),N,1./uIor);
+  vec2 o=R.xy/max(-R.z,.25)*(h*uHgt+1.)*T*uRefr;
+  float lim=min(mx*uRefr,.85*T*(1.-t));
+  return o*min(1.,lim/max(length(o),1e-4));}
+
+vec3 barGlass(vec2 pos,float d,vec2 n2,float lumK){
+  float S=uS,T=uBarBand*S;
+  float t=clamp(-d/T,0.,1.);
+  vec2 off=refrOff(t,n2,T,10.*S);
+  float bend=clamp(length(off)/(T*.85),0.,1.),ds=uDisp*.06*bend;
+  vec2 P=pos/uRes,o=off/uRes;
+  vec3 sh=vec3(texture2D(uScn,P+o*(1.+ds)).r,texture2D(uScn,P+o).g,texture2D(uScn,P+o*(1.-ds)).b);
+  vec3 b1=texture2D(uBl1,P+o).rgb,b2=texture2D(uBl2,P+o).rgb;
+  float wt=smoothstep(.15,.8,t);
+  float w1=clamp(uBarBlur/3.,0.,1.)*.4*wt,w2=clamp((uBarBlur-3.)/5.,0.,1.)*.4*wt;
+  vec3 col=mix(mix(sh,b1,w1),b2,w2);
+  float l=dot(col,vec3(.299,.587,.114));col=mix(vec3(l),col,1.15);
+  col=mix(col,vec3(1.),.10*(1.-lumK));
+  col=mix(col,vec3(0.),.06*lumK);
+  vec2 Ld=vec2(cos(uLight),sin(uLight));float lit=dot(n2,Ld);
+  float g=.12+.88*pow(abs(lit),3.);
+  col=mix(col,vec3(0.),.10*uShade/.6*smoothstep(6.*S,0.,-d)*max(-lit,0.));
+  col+=vec3(smoothstep(3.*S,0.,-d)*.10*(.4+.6*g)*uRim);
+  col=mix(col,vec3(1.),clamp(smoothstep(1.1*S,0.,-d)*g*uRim*.9,0.,1.));
+  col=mix(col,vec3(1.),pow(1.-t,2.)*.12*uSpec*(1.-.5*lumK));
+  return col;}
+
+vec2 gIp;float gPc;
+vec3 pillGlass(vec2 pos,float d,vec2 n2,vec3 cb,float lumK){
+  float S=uS,p=clamp(uP,0.,1.),T=mix(6.,12.,p)*S;
+  float t=clamp(-d/T,0.,1.);vec2 c=uPill.xy;
+  vec2 off=refrOff(t,n2,T,mix(5.,10.,p)*S);
+  float zf=1.+(uLensZoom-1.)*p*smoothstep(0.,1.,t);
+  vec2 zp=c+(pos-c)/zf;
+  gIp=mix(pos,zp+off*.6,p);
+  float bend=clamp(length(off)/(T*.85),0.,1.),ds=uDisp*(.06+.30*p)*bend;
+  vec2 P=zp/uRes,o=off/uRes;
+  vec3 sh=vec3(texture2D(uScn,P+o*(1.+ds)).r,texture2D(uScn,P+o).g,texture2D(uScn,P+o*(1.-ds)).b);
+  vec3 b1=texture2D(uBl1,P+o).rgb,b2=texture2D(uBl2,P+o).rgb;
+  float wt=smoothstep(.15,.8,t)*(1.-p);
+  vec3 g=mix(mix(sh,b1,clamp(uBarBlur/3.,0.,1.)*.4*wt),b2,clamp((uBarBlur-3.)/5.,0.,1.)*.4*wt);
+  vec3 base=mix(g,cb,(1.-p)*smoothstep(.1,.7,t));
+  vec3 col=mix(base,vec3(1.),mix(uPillBr,.04,p));
+  vec2 Ld=vec2(cos(uLight),sin(uLight));float lit=dot(n2,Ld);
+  float g2=.12+.88*pow(abs(lit),3.);
+  col=mix(col,vec3(0.),mix(.05,.10,p)*uShade/.6*smoothstep(6.*S,0.,-d)*max(-lit,0.));
+  col+=vec3(smoothstep(3.*S,0.,-d)*(.04+.10*p)*(.4+.6*g2)*uRim);
+  col=mix(col,vec3(1.),clamp(smoothstep(1.1*S,0.,-d)*g2*.55*mix(1.,1.5,p)*uRim,0.,1.));
+  col=mix(col,vec3(1.),pow(1.-t,2.)*.18*p*uSpec*(1.-.5*lumK));
+  return col;}
+
+// ---------- Panel kính của UI (ô tìm kiếm, track công tắc, nút đăng xuất) ----------
+vec3 panelG(vec3 c,vec2 px,vec4 L,float tint,vec3 tc,float lumK){
+  float S=uS;
+  if(bb(px,L)>=70.*S)return c;
+  c=shdBar(c,capD(px+vec2(0.,2.*S),L),capD(px+vec2(0.,14.*S),L));
+  float d=capD(px,L);
+  if(d<1.){
+    vec2 n=normalize(vec2(capD(px+vec2(1.5*S,0.),L)-d,capD(px+vec2(0.,1.5*S),L)-d)+1e-5);
+    vec3 g=barGlass(px,d,n,lumK);
+    g=mix(g,tc,tint*.72);
+    c=mix(c,g,smoothstep(1.,-1.,d));
+  }
+  return c;}
+// ---------- Núm công tắc: mini lens khúc xạ ----------
+vec3 knobG(vec3 c,vec2 px,vec4 L,float lumK){
+  float S=uS;
+  if(bb(px,L)>=40.*S)return c;
+  float dn=capD(px+vec2(0.,2.*S),L),df=capD(px+vec2(0.,10.*S),L);
+  float sa=(1.-smoothstep(-4.*S,4.*S,dn))*.10+(1.-smoothstep(-11.*S,11.*S,df))*.22;
+  c=mix(c,c*c*.55,clamp(sa*uShadow,0.,.8));
+  float d=capD(px,L);
+  if(d<1.){
+    vec2 n=normalize(vec2(capD(px+vec2(1.5*S,0.),L)-d,capD(px+vec2(0.,1.5*S),L)-d)+1e-5);
+    float T=min(12.*S,min(L.z,L.w)*.92);
+    float t=clamp(-d/T,0.,1.);
+    vec2 off=refrOff(t,n,T,10.*S);
+    float zf=1.+(uLensZoom-1.)*smoothstep(0.,1.,t);
+    vec2 zp=L.xy+(px-L.xy)/zf;
+    float bend=clamp(length(off)/(T*.85),0.,1.),ds=uDisp*.36*bend;
+    vec2 P=zp/uRes,o=off/uRes;
+    vec3 col=vec3(texture2D(uScn,P+o*(1.+ds)).r,texture2D(uScn,P+o).g,texture2D(uScn,P+o*(1.-ds)).b);
+    col=mix(col,vec3(1.),.05);
+    vec2 Ld=vec2(cos(uLight),sin(uLight));float lit=dot(n,Ld);
+    float g2=.12+.88*pow(abs(lit),3.);
+    col=mix(col,vec3(0.),.10*uShade/.6*smoothstep(6.*S,0.,-d)*max(-lit,0.));
+    col+=vec3(smoothstep(3.*S,0.,-d)*.14*(.4+.6*g2)*uRim);
+    col=mix(col,vec3(1.),clamp(smoothstep(1.1*S,0.,-d)*g2*.8*uRim,0.,1.));
+    col=mix(col,vec3(1.),pow(1.-t,2.)*.18*uSpec*(1.-.5*lumK));
+    c=mix(c,col,smoothstep(1.,-1.,d));
+  }
+  return c;}
+
+float rbox(vec2 p,vec4 L){float r=min(24.*uS,min(L.z,L.w));vec2 q=abs(p-L.xy)-L.zw+r;
+  return length(max(q,0.))+min(max(q.x,q.y),0.)-r;}
+// thẻ kính: bẻ sáng ở mép, giữa giữ nét để chữ dễ đọc
+vec3 cardG(vec3 c,vec2 px,vec4 L,float lumK){
+  float S=uS;if(bb(px,L)>=40.*S)return c;
+  c=shdBar(c,rbox(px+vec2(0.,2.*S),L),rbox(px+vec2(0.,12.*S),L));
+  float d=rbox(px,L);if(d>=1.)return c;
+  vec2 n=normalize(vec2(rbox(px+vec2(1.5*S,0.),L)-d,rbox(px+vec2(0.,1.5*S),L)-d)+1e-5);
+  float T=16.*S,t=clamp(-d/T,0.,1.);vec2 P=px/uRes,o=refrOff(t,n,T,13.*S)/uRes;float ds=uDisp*.12;
+  vec3 g=vec3(texture2D(uScn,P+o*(1.+ds)).r,texture2D(uScn,P+o).g,texture2D(uScn,P+o*(1.-ds)).b);
+  g=mix(g,vec3(1.),.13*(1.-.6*lumK));
+  float lit=abs(dot(n,vec2(cos(uLight),sin(uLight))));
+  g=mix(g,vec3(1.),clamp(smoothstep(1.2*S,0.,-d)*(.15+.75*lit*lit*lit)*uRim,0.,1.));
+  g+=vec3(pow(1.-t,2.)*.09*uSpec);
+  return mix(c,g,smoothstep(1.,-1.,d));}
+
+void main(){
+  vec2 px=gl_FragCoord.xy,uv=px/uRes;float S=uS;
+  gIp=px;gPc=0.;
+  // [1] scene nền (2 trang đang trượt)
+  vec3 c=texture2D(uScn,uv).rgb;
+  float lumK=smoothstep(.4,.75,uLum);
+  float sa=.55+.45*(1.-smoothstep(.4,.8,dot(texture2D(uBl2,uv).rgb,vec3(.299,.587,.114))));
+  float Rg=70.*S;
+  for(int i=0;i<8;i++)c=cardG(c,px,uCd[i],lumK);
+  bool nb=bb(px,uBar)<Rg,np=bb(px,uPill)<Rg;
+  // giọt kính thuộc màn Nhà: bị cắt tại mép trang (uGClip) và tắt hẳn khi ra khỏi màn hình
+  bool ng=px.x<uGClip&&min(min(bb(px,uD0),bb(px,uD1)),min(bb(px,uD2),bb(px,uL1)))<Rg;
+  // [2] bóng đổ
+  if(nb)c=shdBar(c,fB(px+vec2(0.,2.*S)),fB(px+vec2(0.,14.*S)));
+  if(ng)c=shd(c,fG(px+vec2(0.,2.*S)),fG(px+vec2(0.,14.*S)),sa);
+  // [3] thân kính bar
+  vec3 cb=c;
+  if(nb){float d=fB(px);if(d<1.){vec2 n=NORM(fB,px,d);
+    c=mix(c,barGlass(px,d,n,lumK),smoothstep(1.,-1.,d));}}
+  // [3b] panel + núm của UI trang
+  c=panelG(c,px,uPn0,uPT.x,uTc0,lumK);
+  vec3 tcg=vec3(.18,.85,.4);
+  c=panelG(c,px,uPn1,uPT.y,tcg,lumK);
+  c=panelG(c,px,uPn2,uPT.z,tcg,lumK);
+  c=panelG(c,px,uPn3,uPT.w,tcg,lumK);
+  c=knobG(c,px,uKn0,lumK);c=knobG(c,px,uKn1,lumK);c=knobG(c,px,uKn2,lumK);
+  cb=c;
+  // [4] thân kính pill (nghỉ + lens)
+  if(np){
+    if(uP>.004)c=shdPill(c,fP(px+vec2(0.,2.*S)),fP(px+vec2(0.,10.*S)));
+    cb=c;
+    float d=fP(px);if(d<1.){vec2 n=NORM(fP,px,d);
+      vec3 g=pillGlass(px,d,n,cb,lumK);
+      float cov=smoothstep(1.,-1.,d);
+      c=mix(c,g,cov);gPc=cov*clamp(uP,0.,1.);}
+  }
+  // giọt kính
+  float dropCov=0.;
+  if(ng){float d=fG(px);if(d<1.){vec2 n=NORM(fG,px,d);
+    float da=sdSq(px-uD0.xy,uD0.zw,uDr.x,uDn.x),db=sdSq(px-uD1.xy,uD1.zw,uDr.y,uDn.y);
+    float dc=sdSq(px-uD2.xy,uD2.zw,uDr.z,uDn.z),d1=sdL(px,uL1);
+    float dm=min(min(da,db),min(dc,d1)),s6=6.*S;
+    float wa=exp(-(da-dm)/s6),wb=exp(-(db-dm)/s6),wc=exp(-(dc-dm)/s6),w1=exp(-(d1-dm)/s6);
+    float T=uBand*(wa*min(uD0.z,uD0.w)+wb*min(uD1.z,uD1.w)+wc*min(uD2.z,uD2.w)+w1*min(uL1.z,uL1.w))/(wa+wb+wc+w1);
+    dropCov=smoothstep(1.,-1.,d);
+    c=mix(c,glassD(px,d,n,T),dropCov);}}
+  // [5] ICON + CHỮ: vẽ SAU CÙNG, sắc nét
+  if(bb(px,vec4(uBar.xy,uBar.zw+vec2(24.*S)))<1.){
+    vec2 iu=gIp/uRes,e=vec2(S)/uRes;
+    float a=texture2D(uIco,iu).a;
+    float sh=(texture2D(uIco,iu+vec2(0.,e.y)).a+texture2D(uIco,iu+vec2(e.x,e.y)).a
+             +texture2D(uIco,iu+vec2(-e.x,e.y)).a+texture2D(uIco,iu+vec2(0.,2.*e.y)).a+a)*.2;
+    float tab=clamp(floor((gIp.x-uTab.x)/uTab.y),0.,3.);
+    float sw=tab<.5?uSel.x:(tab<1.5?uSel.y:(tab<2.5?uSel.z:uSel.w));
+    float kc=clamp(max(sw,gPc),0.,1.);
+    vec3 ic=mix(uBase.rgb,uAccE.rgb,kc);
+    float ia=mix(uBase.a,uAccE.a,kc)*mix(.72,1.,kc);
+    float m=1.-dropCov;
+    c=mix(c,vec3(0.),sh*.18*uBase.r*m);
+    c=mix(c,ic,a*ia*m);
+  }
+  c+=(fract(sin(dot(px,vec2(12.9898,78.233)))*43758.5453)-.5)/255.;
+  gl_FragColor=vec4(c,1.);
+}`;
+
+const DEF={refr:1.6,band:.12,hgt:1.1,ior:1.5,disp:.5,bmid:3,tint:.08,spec:1,rim:1,shade:.6,light:135,tilt:1,meta:36,sqn:3.2,bg:1,anim:true,wall:false,
+ barBand:9,barBlur:2,pillBr:.18,lensZoom:1.18,accent:'#ffffff',shadow:1,
+ par:.6,spd:1,swipe:true,cardAnim:true};
+const cfg=Object.assign({},DEF);
+const DEFS=[['bg','Độ sáng nền',.2,1.5,.05],['refr','Khúc xạ',0,3,.05],['band','Độ rộng dải mép (giọt)',.05,.3,.01],['hgt','Độ cao kính',.3,2,.05],
+ ['ior','Chiết suất',1.1,2,.05],['bmid','Độ blur giữa (giọt, px)',0,8,.5],['disp','Tán sắc màu',0,1.5,.05],['tint','Tint thích ứng (giọt)',0,.2,.01],
+ ['rim','Cường độ rim',0,2,.05],['spec','Fresnel',0,2,.05],['shade','Bóng cạnh trong',0,1,.05],['light','Hướng sáng (độ)',0,360,5],
+ ['tilt','Nghiêng theo máy',0,1.5,.1],['meta','Độ dính (metaball)',0,80,1],['sqn','Độ vuông (squircle)',2,8,.1]];
+const DEFS_BAR=[['barBand','Độ rộng dải mép bar (px)',3,20,.5],['barBlur','Độ blur giữa bar (px)',0,8,.25],['pillBr','Độ sáng pill nghỉ',.05,.4,.01],
+ ['lensZoom','Độ phóng lens',1,1.4,.01],['shadow','Độ đậm bóng bar',0,2,.05]];
+const DEFS_NAV=[['par','Parallax nền (tốc độ nền / nội dung)',0,1,.05],['spd','Tốc độ spring chuyển màn',.5,2,.05]];
+const ALLDEFS=DEFS.concat(DEFS_BAR,DEFS_NAV);
+
+const cv=document.getElementById('c');
+const gl=cv.getContext('webgl',{antialias:false,alpha:false,powerPreference:'high-performance'})||cv.getContext('experimental-webgl');
+if(!gl){document.body.innerHTML='<p style="padding:24px">Trình duyệt không hỗ trợ WebGL</p>';throw 0;}
+
+function sh(type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)){document.body.innerHTML='<pre id="err" style="padding:16px;white-space:pre-wrap">'+gl.getShaderInfoLog(s)+'</pre>';throw 0;}return s;}
+const buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+function mkProg(fs,names){
+  const p=gl.createProgram();gl.attachShader(p,sh(gl.VERTEX_SHADER,VS));gl.attachShader(p,sh(gl.FRAGMENT_SHADER,fs));
+  gl.bindAttribLocation(p,0,'a');gl.linkProgram(p);gl.useProgram(p);
+  gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+  const u={};names.split(',').forEach(n=>u[n]=gl.getUniformLocation(p,n));return{p,u};}
+const P1=mkProg(FS1,'uRes,uTime,uTexA,uTexB,uWall,uUseWall,uWallA,uBg,uFr,uNB,uPar,uSA,uSB,uDim,uA0,uA1,uA2,uA3,uA4,uB0,uB1,uB2,uB3,uB4');
+const P2=mkProg(FS2,'uSrc,uTexel,uInv,uUp');
+const P3=mkProg(FS3,'uRes,uS,uScn,uBl1,uBl2,uIco,uBar,uPill,uL1,uD0,uD1,uD2,uDr,uDn,uN,uRefr,uDisp,uBand,uHgt,uIor,uSpec,uLight,uBmid,uTint,uMeta,uShade,uRim,uBarBand,uBarBlur,uPillBr,uLensZoom,uShadow,uP,uLum,uGClip,uTab,uSel,uBase,uAccE,uPn0,uPn1,uPn2,uPn3,uKn0,uKn1,uKn2,uPT,uTc0,uCd[0]');
+const P4=mkProg(FS4,'uBl2,uRect');
+gl.useProgram(P1.p);gl.uniform1i(P1.u.uTexA,0);gl.uniform1i(P1.u.uTexB,6);gl.uniform1i(P1.u.uWall,2);
+gl.useProgram(P2.p);gl.uniform1i(P2.u.uSrc,7);
+gl.useProgram(P3.p);gl.uniform1i(P3.u.uScn,3);gl.uniform1i(P3.u.uIco,1);gl.uniform1i(P3.u.uBl1,4);gl.uniform1i(P3.u.uBl2,5);
+gl.useProgram(P4.p);gl.uniform1i(P4.u.uBl2,5);
+
+function setTex(){gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);}
+function mkTex(unit){const t=gl.createTexture();gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(gl.TEXTURE_2D,t);setTex();return t;}
+function bindT(unit,t){gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(gl.TEXTURE_2D,t);}
+// pm=true: UNPACK_PREMULTIPLY_ALPHA_WEBGL (icon/chữ/trang) để không viền răng cưa
+function upload(unit,tex,c,pm){bindT(unit,tex);gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,!!pm);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,c);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,false);}
+const texI=mkTex(1),texW=mkTex(2);
+gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array([0,0,0,255]));
+// mỗi màn 1 texture riêng (4 texture, không ghép texture rộng); unit 6 dùng làm chỗ upload/bind trang B
+const pageTex=[0,1,2,3].map(()=>mkTex(6));
+let wallA=1;
+function rt(w,h){w=Math.max(1,w|0);h=Math.max(1,h|0);const t=mkTex(7);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,w,h,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+  const fb=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);return{t,fb,w,h};}
+let RT=null;
+function freeRT(){if(RT)RT.forEach(r=>{gl.deleteTexture(r.t);gl.deleteFramebuffer(r.fb);});}
+
+const pageC=[0,1,2,3].map(()=>document.createElement('canvas')),icoC=document.createElement('canvas');
+const TABS=['Nhà','Tìm','Thích','Hồ sơ'],NT=4,BH=64,BOT=12;
+const FONT='system-ui,-apple-system,"Segoe UI",Roboto,sans-serif';
+let sab=0,W,H,S,sel=0,dest=0,f=0,dirty=true,DR=[],tilt=0,animT=0;
+const DN=[3.6,2.2,3.4];
+const bar={cx:0,cy:0,hw:0,hh:0,x0:0,iw:0};
+const tabX=i=>bar.x0+bar.iw*(i+.5);
+const pill={x:0,vx:0,p:0,vp:0},L1={x:0,y:0,vx:0,vy:0,p:0,vp:0,rw:74,rh:74};
+const selW=[1,0,0,0];
+let tgt0=0,tp0=0,tgt1={x:0,y:0},tp1=0;
+const lerp=(a,b,t)=>a+(b-a)*t,clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
+// trạng thái các màn
+const SC=[null,{y:0,vy:0,max:0},{y:0,vy:0,max:0},null];       // cuộn dọc màn Tìm/Thích
+const ANIM=[null,{t0:null,done:false},{t0:null,done:false},null]; // animation thẻ (chạy 1 lần)
+const pdirty=[true,true,true,true],lastSc=[0,0,0,0];
+const tog=[true,false,true],kn=[0,1,2].map(i=>({x:tog[i]?1:0,vx:0})),kp=[0,1,2].map(()=>({p:0,vp:0})),kpT=[0,0,0];
+const lo={p:0,vp:0};let loT=0;
+let Q='';
+const norm=t=>t.normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/đ/gi,'d').toLowerCase().trim();
+const found=()=>[0,1,2,3,4,5].filter(k=>norm(CN[k]+' '+CS[k]).includes(norm(Q)));
+const searchMax=()=>Math.max(0,176+Math.ceil(found().length/2)*(CH1+16)-16+BH+BOT+sab+36-H);
+let CH1=180,CH2=100,PR={},SRCH={};
+const TOGL=['Thông báo','Âm thanh','Chia sẻ vị trí'];
+const KW=19,KH=15;
+// bảng màu nền 5 điểm cho từng màn
+const PAL=[
+ [[1,.32,.06],[1,.78,.22],[.45,.95,.9],[.02,.72,1],[.1,.4,1]],          // Nhà: cam→vàng→xanh ngọc→xanh dương
+ [[.42,.12,.82],[.72,.2,.85],[1,.32,.62],[1,.5,.4],[1,.65,.2]],          // Tìm: tím→hồng→cam
+ [[.12,.78,.36],[.05,.72,.52],[.02,.62,.68],[.06,.38,.68],[.04,.14,.46]],// Thích: xanh lá→xanh ngọc→navy
+ [[.9,.1,.16],[1,.32,.1],[1,.56,.1],[1,.76,.18],[1,.9,.38]]];            // Hồ sơ: đỏ→cam→vàng
+
+// ================= VẼ 4 MÀN BẰNG CANVAS 2D =================
+function ctxFor(i){const c=pageC[i];if(c.width!==cv.width||c.height!==cv.height){c.width=cv.width;c.height=cv.height;}
+  const x=c.getContext('2d');x.setTransform(1,0,0,1,0,0);x.clearRect(0,0,c.width,c.height);x.setTransform(S,0,0,S,0,0);
+  x.textBaseline='middle';x.textAlign='left';x.globalAlpha=1;return x;}
+function upT(i){upload(6,pageTex[i],pageC[i],true);}
+function rr(x,X,Y,w,h,r){r=Math.min(r,w/2,h/2);x.beginPath();x.moveTo(X+r,Y);x.arcTo(X+w,Y,X+w,Y+h,r);x.arcTo(X+w,Y+h,X,Y+h,r);x.arcTo(X,Y+h,X,Y,r);x.arcTo(X,Y,X+w,Y,r);x.closePath();}
+// chữ trắng + bóng nhẹ
+function T(x,s,X,Y,font,al,a,col){x.save();x.font=font;x.textAlign=al||'left';x.fillStyle=col||'#fff';x.globalAlpha*=(a==null?1:a);
+  x.shadowColor='rgba(0,0,0,.28)';x.shadowBlur=6*S;x.shadowOffsetY=S;x.fillText(s,X,Y);x.restore();}
+function star(x,cx,cy,R,r){x.beginPath();for(let i=0;i<10;i++){const a=-Math.PI/2+i*Math.PI/5,rad=i%2?r:R;
+  const px=cx+Math.cos(a)*rad,py=cy+Math.sin(a)*rad;i?x.lineTo(px,py):x.moveTo(px,py);}x.closePath();}
+function heart(x,cx,cy,s){x.beginPath();x.moveTo(cx,cy+s*.9);x.bezierCurveTo(cx-s*1.5,cy-s*.1,cx-s*.9,cy-s*1.1,cx,cy-s*.4);
+  x.bezierCurveTo(cx+s*.9,cy-s*1.1,cx+s*1.5,cy-s*.1,cx,cy+s*.9);x.closePath();}
+// tiến độ animation thẻ (stagger 40ms): 0..1, easeOutCubic
+function cardProg(i,k,now){if(!cfg.cardAnim)return 1;const a=ANIM[i];if(a.t0==null)return 0;
+  const p=clamp((now-a.t0-k*40)/480,0,1);return 1-Math.pow(1-p,3);}
+
+function drawHome(){
+  const x=ctxFor(0),fs=Math.min(W*.13,60);
+  T(x,'Liquid Glass',W/2,H*.09,'800 '+fs+'px '+FONT,'center',.92);
+  T(x,'Giữ và kéo viên kính để thử',W/2,H*.09+fs*.9,'500 '+Math.max(13,Math.min(W*.035,16))+'px '+FONT,'center',.8);
+  const q=PR.tip;
+  T(x,'Mẹo dùng thử',q.x+20,q.y+24,'700 16px '+FONT);
+  T(x,'Kéo hai giọt lại gần để chúng hoà vào nhau',q.x+20,q.y+49,'500 13px '+FONT,'left',.88);
+  T(x,'Vuốt ngang để chuyển trang',q.x+20,q.y+69,'500 13px '+FONT,'left',.88);
+  upT(0);}
+
+const CC=[['#ff3d71','#ff9a5c'],['#ffb020','#ff5f2e'],['#00d4a8','#2f8bff'],['#3d6bff','#9a4dff'],['#b04dff','#ff4da6'],['#ff7a30','#ffd93d']];
+const CN=['Neon','Sóng','Lửa','Biển','Mây','Hoàng hôn'],CS=['Xu hướng mới','Âm nhạc','Nóng nhất','Du lịch','Thư giãn','Nhiếp ảnh'];
+function drawSearch(now){
+  const x=ctxFor(1),sc=SC[1].y;
+  T(x,'Khám phá',20,56-sc,'800 30px '+FONT,'left',1);
+  const cw=(W-48)/2,ch=CH1;
+  T(x,Q.trim()?found().length+' kết quả':'Gợi ý cho bạn',20,154-sc,'700 18px '+FONT);
+  const list=found();
+  if(!list.length)T(x,'Thử từ khác, ví dụ "biển" hoặc "âm nhạc"',20,190-sc,'500 14px '+FONT);
+  for(let n=0;n<list.length;n++){
+    const k=list[n],X=16+(n%2)*(cw+16),Y=176+Math.floor(n/2)*(ch+16)-sc;
+    if(Y>H||Y+ch<-40)continue;
+    const p=cardProg(1,k,now);if(p<=0)continue;
+    x.save();x.globalAlpha=p;x.translate(0,(1-p)*36);
+    const g=x.createLinearGradient(X,Y,X+cw,Y+ch);g.addColorStop(0,CC[k][0]);g.addColorStop(1,CC[k][1]);
+    x.save();rr(x,X,Y,cw,ch,24);x.fillStyle=g;x.fill();x.clip();
+    x.fillStyle='rgba(255,255,255,.28)';x.beginPath();x.arc(X+cw*.82,Y+ch*.24,ch*.34,0,6.3);x.fill();
+    x.fillStyle='rgba(255,255,255,.16)';x.beginPath();x.arc(X+cw*.18,Y+ch*.46,ch*.16,0,6.3);x.fill();
+    x.fillStyle='rgba(255,255,255,.42)';
+    if(k%2===0)star(x,X+cw*.74,Y+ch*.56,ch*.2,ch*.085);else star(x,X+cw*.3,Y+ch*.3,ch*.17,ch*.07);x.fill();
+    x.fillStyle='rgba(0,0,0,.10)';x.beginPath();x.arc(X+cw*.9,Y+ch*.95,ch*.3,0,6.3);x.fill();
+    x.restore();
+    let fz=Math.min(30,cw*.17);x.font='800 '+fz+'px '+FONT;const mw=x.measureText(CN[k]).width;if(mw>cw-32)fz*=(cw-32)/mw;
+    T(x,CN[k],X+16,Y+ch-46,'800 '+fz+'px '+FONT,'left',1);
+    T(x,CS[k],X+16,Y+ch-20,'600 13px '+FONT,'left',.88);
+    x.restore();
+  }
+  // ô tìm kiếm cố định (kính nằm đè lên, nội dung cuộn phía dưới khúc xạ qua kính)
+  const r=SRCH,cx0=r.cx-r.hw+26;
+  x.save();x.strokeStyle='#fff';x.globalAlpha=.9;x.lineWidth=2.2;x.lineCap='round';x.beginPath();
+  x.arc(cx0,r.cy-1.5,7,0,6.3);x.moveTo(cx0+5,r.cy+3.5);x.lineTo(cx0+10.5,r.cy+9);x.stroke();x.restore();
+  upT(1);}
+
+const LC=['#ff5e7e','#ffb938','#35d6c3','#6c8bff','#b36bff'];
+const LT=['Hoàng hôn Đà Lạt','Cà phê buổi sáng','Playlist đêm khuya','Biển Phú Quốc','Góc phố cũ Hà Nội'];
+const LS=['Đã lưu 2 ngày trước','Quán nhỏ ở Quận 3','42 bài hát · 2 giờ','Album 120 ảnh','Chuyến đi tháng 10'];
+function drawLikes(now){
+  const x=ctxFor(2),sc=SC[2].y;
+  T(x,'Yêu thích',20,56-sc,'800 30px '+FONT,'left',1);
+  const cw=W-32,ch=CH2;
+  T(x,'5 mục đã lưu, mới nhất ở trên',20,98-sc,'500 14px '+FONT,'left',.85);
+  for(let k=0;k<5;k++){
+    const X=16,Y=136+k*(ch+14)-sc;
+    if(Y>H||Y+ch<-40)continue;
+    const p=cardProg(2,k,now);if(p<=0)continue;
+    x.save();x.globalAlpha=p;x.translate(0,(1-p)*36);
+    const R=Math.min(30,ch*.32),cy=Y+ch/2,ccx=X+18+R;
+    const g=x.createLinearGradient(ccx-R,cy-R,ccx+R,cy+R);g.addColorStop(0,'#fff');g.addColorStop(.25,LC[k]);g.addColorStop(1,LC[k]);
+    x.fillStyle=g;x.beginPath();x.arc(ccx,cy,R,0,6.3);x.fill();
+    x.fillStyle='rgba(255,255,255,.35)';x.beginPath();x.arc(ccx-R*.3,cy-R*.35,R*.28,0,6.3);x.fill();
+    const tx=ccx+R+16;
+    T(x,LT[k],tx,cy-11,'700 17px '+FONT,'left',1);
+    T(x,LS[k],tx,cy+12,'500 13px '+FONT,'left',.78);
+    x.save();x.fillStyle='#ff4d73';x.shadowColor='rgba(0,0,0,.25)';x.shadowBlur=6*S;x.shadowOffsetY=S;heart(x,X+cw-34,cy,11);x.fill();x.restore();
+    x.restore();
+  }
+  upT(2);}
+
+function drawProfile(){
+  const x=ctxFor(3),P=PR;
+  // avatar
+  x.save();const g=x.createLinearGradient(W/2-P.avR,P.avY-P.avR,W/2+P.avR,P.avY+P.avR);g.addColorStop(0,'#7b5cff');g.addColorStop(1,'#00c6ff');
+  x.shadowColor='rgba(0,0,0,.28)';x.shadowBlur=18*S;x.shadowOffsetY=6*S;
+  x.fillStyle=g;x.beginPath();x.arc(W/2,P.avY,P.avR,0,6.3);x.fill();x.restore();
+  x.strokeStyle='rgba(255,255,255,.95)';x.lineWidth=4;x.beginPath();x.arc(W/2,P.avY,P.avR,0,6.3);x.stroke();
+  T(x,'M',W/2,P.avY+2,'800 '+P.avR*.95+'px '+FONT,'center',1);
+  T(x,'Minh Anh',W/2,P.nameY,'800 24px '+FONT,'center',1);
+  T(x,'@minhanh.glass',W/2,P.nameY+24,'500 14px '+FONT,'center',.82);
+  // 3 số thống kê
+  T(x,'Thích ảnh phim, cà phê và những chuyến đi',W/2,P.nameY+46,'500 13px '+FONT,'center',.92);
+  const s=P.stats;
+  const nums=['128','4,2K','310'],labs=['Bài viết','Người theo dõi','Đang theo dõi'];
+  for(let i=0;i<3;i++){const cx=s.x+s.w*(i+.5)/3;
+    T(x,nums[i],cx,s.y+s.h*.4,'800 22px '+FONT,'center',1);T(x,labs[i],cx,s.y+s.h*.74,'500 12px '+FONT,'center',.85);
+    if(i){x.save();x.strokeStyle='rgba(255,255,255,.35)';x.beginPath();x.moveTo(s.x+s.w*i/3,s.y+14);x.lineTo(s.x+s.w*i/3,s.y+s.h-14);x.stroke();x.restore();}}
+  // nhãn công tắc
+  for(let i=0;i<3;i++){const y=P.trk[i].cy;T(x,TOGL[i],38,y-8,'600 15px '+FONT);
+    T(x,['Lượt thích và bình luận','Hiệu ứng khi chạm','Hiển thị với bạn bè'][i],38,y+11,'500 12px '+FONT,'left',.78);}
+  T(x,'Đăng xuất',P.logout.cx,P.logout.cy,'700 17px '+FONT,'center',1);
+  upT(3);}
+function drawPageN(i,now){if(i===0)drawHome();else if(i===1)drawSearch(now);else if(i===2)drawLikes(now);else drawProfile();}
+
+// icon 24px, nét 2px, đầu nét tròn
+const ICONS=[
+ x=>{x.moveTo(-10,0);x.lineTo(0,-9);x.lineTo(10,0);x.moveTo(-7,-3);x.lineTo(-7,9);x.lineTo(7,9);x.lineTo(7,-3);},
+ x=>{x.arc(-2,-2,7.5,0,6.3);x.moveTo(3.6,3.6);x.lineTo(10,10);},
+ x=>{x.moveTo(0,9);x.bezierCurveTo(-12,0,-8,-10,0,-4);x.bezierCurveTo(8,-10,12,0,0,9);},
+ x=>{x.arc(0,-5,5,0,6.3);x.moveTo(-9,10);x.quadraticCurveTo(0,-2,9,10);}];
+function drawIcons(){
+  icoC.width=cv.width;icoC.height=cv.height;
+  const x=icoC.getContext('2d');x.setTransform(S,0,0,S,0,0);x.clearRect(0,0,W,H);
+  const sn=v=>Math.round(v*S)/S;
+  TABS.forEach((n,i)=>{
+    const on=i===sel,cx=sn(tabX(i)),ci=sn(bar.cy-9);
+    x.save();x.translate(cx,ci);x.strokeStyle='#fff';x.lineWidth=on?2.4:2;x.lineCap='round';x.lineJoin='round';
+    x.beginPath();ICONS[i](x);x.stroke();x.restore();
+    x.fillStyle='#fff';x.font=(on?'700':'600')+' 10px system-ui,-apple-system,"Segoe UI",sans-serif';
+    x.textAlign='center';x.textBaseline='alphabetic';
+    x.fillText(n,cx,sn(ci+12+17));
+  });
+  upload(1,texI,icoC,true);
+}
+function layout(){
+  W=cv.clientWidth;H=cv.clientHeight;S=Math.min(Math.max(devicePixelRatio||1,1),2);
+  sab=parseFloat(getComputedStyle(document.getElementById('sab')).paddingBottom)||0;
+  cv.width=Math.round(W*S);cv.height=Math.round(H*S);
+  const bw=Math.min(W*.92,360);
+  bar.hw=bw/2;bar.hh=BH/2;bar.cx=W/2;bar.cy=H-sab-BOT-BH/2;bar.x0=bar.cx-bar.hw;bar.iw=bw/NT;
+  const U=Math.min(W,H*.55),gY=H*.47;
+  DR=[[W/2-.25*U,gY,.22*U,.4*U,.15*U],[W/2+.24*U,gY-.24*U,.19*U,.19*U,.19*U],[W/2+.24*U,gY+.22*U,.19*U,.17*U,.07*U]];
+  // kích thước cuộn
+  const botPad=BH+BOT+sab+36;
+  CH1=Math.min(250,Math.max(150,(W-48)/2*1.35));SC[1].max=searchMax();
+  CH2=Math.min(140,Math.max(92,H*.15));SC[2].max=Math.max(0,136+5*(CH2+14)-14+botPad-H);
+  SC[1].y=clamp(SC[1].y,0,SC[1].max);SC[2].y=clamp(SC[2].y,0,SC[2].max);
+  SRCH={cx:W/2,cy:104,hw:(W-40)/2,hh:22};
+  // bố cục màn Hồ sơ
+  const avR=Math.min(52,W*.14),avY=Math.max(avR+64,H*.17),nameY=avY+avR+30,sp=clamp(H*.07,46,58);
+  const sH=68,sY=nameY+66,tY0=sY+sH+46;
+  PR={avR,avY,nameY,tip:{x:20,y:H-sab-BOT-BH-108,w:W-40,h:90},
+    set:{x:20,y:tY0-sp/2-4,w:W-40,h:3*sp+8},stats:{x:20,y:sY,w:W-40,h:sH},
+    trk:[0,1,2].map(i=>({cx:W-70,cy:tY0+i*sp,hw:32,hh:16,row:sp})),
+    logout:{cx:W/2,cy:tY0+3*sp+14,hw:Math.min(120,(W-60)/2),hh:24}};
+  freeRT();const w=cv.width,h=cv.height;
+  RT=[rt(w,h),rt(w/2,h/2),rt(w/4,h/4),rt(w/2,h/2),rt(1,1)];
+  // dựng lại texture cả 4 màn
+  for(let i=0;i<4;i++){drawPageN(i,performance.now());pdirty[i]=false;lastSc[i]=SC[i]?SC[i].y:0;}
+  drawIcons();dirty=true;
+}
+
+// spring kiểu iOS: response (s), damping ratio; chia bước nhỏ cho ổn định
+function spring(o,k,target,dt,resp,z){
+  resp=resp||.35;z=z||.7;const w=2*Math.PI/resp,K=w*w,C=2*z*w,v='v'+k;
+  const n=Math.max(1,Math.ceil(dt*120)),h=dt/n;
+  for(let i=0;i<n;i++){o[v]+=((target-o[k])*K-o[v]*C)*h;o[k]+=o[v]*h;}}
+function pass(prog,fb,w,h){gl.useProgram(prog.p);gl.bindFramebuffer(gl.FRAMEBUFFER,fb);gl.viewport(0,0,w,h);}
+
+// ===== màu icon thích ứng: luminance nền sau bar (mượt, hysteresis .57/.45), lerp màu .12/frame =====
+let lumSm=.3,lumMeas=.3,isLight=false,lumInit=false,tick=0;const base={r:1,a:1};const rb4=new Uint8Array(4);
+function adaptTarget(){return isLight?[0,.6]:[1,1];}
+function adapt(dt){
+  const f_=n=>1-Math.pow(1-n,dt*60);
+  lumSm+=(lumMeas-lumSm)*f_(.1);
+  if(!isLight&&lumSm>.57)isLight=true;else if(isLight&&lumSm<.45)isLight=false;
+  const t=adaptTarget(),k=f_(.12);base.r+=(t[0]-base.r)*k;base.a+=(t[1]-base.a)*k;
+}
+function adaptBusy(){
+  const t=adaptTarget();
+  return Math.abs(lumSm-lumMeas)>.004||Math.abs(base.r-t[0])>.004||Math.abs(base.a-t[1])>.004||
+    selW.some((w,i)=>Math.abs(w-(i===sel?1:0))>.004);
+}
+function hex3(h){return[parseInt(h.slice(1,3),16)/255,parseInt(h.slice(3,5),16)/255,parseInt(h.slice(5,7),16)/255];}
+
+// vị trí/kích thước UI của trang i sau khi trượt + scale (trang rời đi/vào: 1 → .97)
+function ui(i,r){const d=i-f,s=1-.03*Math.min(Math.abs(d),1);
+  return[W/2+d*W+(r.cx-W/2)*s,H/2+(r.cy-H/2)*s,r.hw*s,r.hh*s];}
+
+function draw(t,dt){
+  const s=S,F=RT[0];
+  // ---- trang đang hiển thị: floor(f) và ceil(f) ----
+  let ia=Math.floor(f),fr=f-ia;
+  if(ia>=3){ia=3;fr=0;}
+  if(fr<4e-4)fr=0;else if(fr>1-4e-4){ia=Math.min(3,ia+1);fr=0;}
+  const nb=fr>0,ib=Math.min(3,ia+1);
+  // [1] scene -> FBO (chỉ bind 2 texture trang khi đang chuyển, đứng yên bind 1)
+  pass(P1,F.fb,F.w,F.h);
+  bindT(0,pageTex[ia]);if(nb)bindT(6,pageTex[ib]);
+  const q=P1.u;
+  gl.uniform2f(q.uRes,F.w,F.h);gl.uniform1f(q.uTime,t);gl.uniform1f(q.uBg,cfg.bg);
+  gl.uniform1f(q.uUseWall,cfg.wall?1:0);gl.uniform1f(q.uWallA,wallA);
+  gl.uniform1f(q.uFr,fr);gl.uniform1f(q.uNB,nb?1:0);gl.uniform1f(q.uPar,cfg.par);
+  gl.uniform1f(q.uSA,1-.03*fr);gl.uniform1f(q.uSB,.97+.03*fr);gl.uniform1f(q.uDim,.22);
+  for(let j=0;j<5;j++){const a=PAL[ia][j],b=PAL[ib][j];gl.uniform3f(q['uA'+j],a[0],a[1],a[2]);gl.uniform3f(q['uB'+j],b[0],b[1],b[2]);}
+  gl.drawArrays(gl.TRIANGLES,0,3);
+  // blur 2 mức: 1/2 (b1) và 1/4 (b2)
+  const bl=(a,b,up)=>{pass(P2,b.fb,b.w,b.h);bindT(7,a.t);gl.uniform2f(P2.u.uTexel,1/a.w,1/a.h);gl.uniform2f(P2.u.uInv,1/b.w,1/b.h);gl.uniform1f(P2.u.uUp,up);gl.drawArrays(gl.TRIANGLES,0,3);};
+  bl(RT[0],RT[1],0);bl(RT[1],RT[2],0);bl(RT[2],RT[3],1);
+  // đo luminance nền sau bar (mỗi 4 frame, đọc 1 pixel)
+  if(tick++%4===0){
+    pass(P4,RT[4].fb,1,1);bindT(5,RT[2].t);
+    const vc=H-bar.cy;
+    gl.uniform4f(P4.u.uRect,(bar.cx-bar.hw+12)/W,(bar.cx+bar.hw-12)/W,(vc-10)/H,(vc+10)/H);
+    gl.drawArrays(gl.TRIANGLES,0,3);
+    gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,rb4);
+    lumMeas=rb4[0]/255+rb4[1]/255/255;
+    if(!lumInit){lumInit=true;lumSm=lumMeas;isLight=lumSm>.51;const a=adaptTarget();base.r=a[0];base.a=a[1];}
+  }
+  adapt(dt);
+  // [2-5] bóng + kính bar + panel + pill + giọt + icon
+  pass(P3,null,cv.width,cv.height);
+  bindT(3,RT[0].t);bindT(4,RT[3].t);bindT(5,RT[2].t);
+  const u=P3.u;
+  gl.uniform2f(u.uRes,cv.width,cv.height);gl.uniform1f(u.uS,s);
+  gl.uniform4f(u.uBar,bar.cx*s,(H-bar.cy)*s,bar.hw*s,bar.hh*s);
+  const restHw=bar.iw/2-4,restHh=bar.hh-4,p=Math.max(pill.p,0),pc=Math.min(p,1);
+  let hw=lerp(restHw,restHw*1.3,p),hh=lerp(restHh,bar.hh+7,p);
+  const wg=.35+.65*pc,v=Math.abs(pill.vx);
+  hw+=Math.min(v*.016,16)*wg/2;hh-=Math.min(v*.006,6)*wg/2;
+  gl.uniform4f(u.uPill,pill.x*s,(H-bar.cy)*s,hw*s,hh*s);
+  // 4 giọt kính thuộc màn Nhà: dịch -f*W để trượt cùng màn, tắt khi ra khỏi màn hình
+  const gx=f*W;
+  const p1=L1.p,ax=Math.abs(L1.vx),ay=Math.abs(L1.vy),r=lerp(74,74*1.1,p1);
+  const hw1=r+Math.min(ax*.016,24)-Math.min(ay*.005,8),hh1=r+Math.min(ay*.016,24)-Math.min(ax*.005,8);
+  L1.rw=hw1;L1.rh=hh1;
+  gl.uniform4f(u.uL1,(L1.x-gx)*s,(H-L1.y)*s,hw1*s,hh1*s);
+  DR.forEach((d,i)=>gl.uniform4f(u['uD'+i],(d[0]-gx)*s,(H-d[1])*s,d[2]*s,d[3]*s));
+  gl.uniform3f(u.uDr,DR[0][4]*s,DR[1][4]*s,DR[2][4]*s);
+  gl.uniform3f(u.uDn,DN[0]*cfg.sqn/3.2,DN[1],DN[2]*cfg.sqn/3.2);
+  gl.uniform1f(u.uN,cfg.sqn);
+  gl.uniform1f(u.uGClip,(W-gx)>0?(W-gx)*s:-1);
+  // UI kính của trang Tìm (ô tìm kiếm) và Hồ sơ (track, núm, đăng xuất)
+  const setR=(n,a)=>{if(a)gl.uniform4f(u[n],a[0]*s,(H-a[1])*s,a[2]*s,a[3]*s);else gl.uniform4f(u[n],-1e5,-1e5,0,0);};
+  const v1=Math.abs(1-f)<1,v3=Math.abs(3-f)<1;let t0=0;
+  if(v1)setR('uPn0',ui(1,SRCH));
+  else if(v3){const lg=PR.logout,k=1+.05*Math.max(lo.p,0);setR('uPn0',ui(3,{cx:lg.cx,cy:lg.cy,hw:lg.hw*k,hh:lg.hh*k}));t0=.38;}
+  else setR('uPn0',null);
+  gl.uniform3f(u.uTc0,1,.27,.23);
+  const tr=[0,0,0];
+  for(let i=0;i<3;i++){setR('uPn'+(i+1),v3?ui(3,PR.trk[i]):null);tr[i]=clamp(kn[i].x,0,1);
+    if(v3){const k=PR.trk[i],kw=KW+3*Math.max(kp[i].p,0)+Math.min(Math.abs(kn[i].vx)*8,6),
+      tx=k.cx+(kn[i].x*2-1)*(k.hw-KW-2.5);setR('uKn'+i,ui(3,{cx:tx,cy:k.cy,hw:kw,hh:KH+1.5*Math.max(kp[i].p,0)}));}
+    else setR('uKn'+i,null);}
+  const cd=[],add=(i,X,Y,w,h)=>{if(Math.abs(i-f)<1&&Y<H&&Y+h>0&&cd.length<32)cd.push(...ui(i,{cx:X+w/2,cy:Y+h/2,hw:w/2,hh:h/2}));};
+  add(0,PR.tip.x,PR.tip.y,PR.tip.w,PR.tip.h);
+  for(let k=0;k<5;k++){const p=cardProg(2,k,performance.now());if(p>0)add(2,16,136+k*(CH2+14)-SC[2].y+(1-p)*36,W-32,CH2);}
+  add(3,PR.stats.x,PR.stats.y,PR.stats.w,PR.stats.h);add(3,PR.set.x,PR.set.y,PR.set.w,PR.set.h);
+  const ca=new Float32Array(32).fill(0);for(let j=0;j<8;j++){ca[j*4]=ca[j*4+1]=-1e5;}
+  for(let j=0;j<cd.length;j+=4)ca.set([cd[j]*s,(H-cd[j+1])*s,cd[j+2]*s,cd[j+3]*s],j);
+  gl.uniform4fv(u['uCd[0]'],ca);
+  gl.uniform4f(u.uPT,t0,tr[0],tr[1],tr[2]);
+  gl.uniform1f(u.uRefr,cfg.refr);gl.uniform1f(u.uDisp,cfg.disp);gl.uniform1f(u.uBand,cfg.band);
+  gl.uniform1f(u.uHgt,cfg.hgt);gl.uniform1f(u.uIor,cfg.ior);gl.uniform1f(u.uSpec,cfg.spec);
+  gl.uniform1f(u.uLight,(cfg.light+tilt*cfg.tilt)*Math.PI/180);
+  gl.uniform1f(u.uBmid,cfg.bmid);gl.uniform1f(u.uRim,cfg.rim);gl.uniform1f(u.uTint,cfg.tint);gl.uniform1f(u.uMeta,cfg.meta);gl.uniform1f(u.uShade,cfg.shade);
+  gl.uniform1f(u.uBarBand,cfg.barBand);gl.uniform1f(u.uBarBlur,cfg.barBlur);gl.uniform1f(u.uPillBr,cfg.pillBr);
+  gl.uniform1f(u.uLensZoom,cfg.lensZoom);gl.uniform1f(u.uShadow,cfg.shadow);
+  gl.uniform1f(u.uP,pc);gl.uniform1f(u.uLum,lumSm);
+  gl.uniform2f(u.uTab,bar.x0*s,bar.iw*s);
+  gl.uniform4f(u.uSel,selW[0],selW[1],selW[2],selW[3]);
+  gl.uniform4f(u.uBase,base.r,base.r,base.r,base.a);
+  const accX=cfg.accent.toLowerCase()!=='#ffffff';
+  if(accX){const c=hex3(cfg.accent);gl.uniform4f(u.uAccE,c[0],c[1],c[2],1);}
+  else gl.uniform4f(u.uAccE,base.r,base.r,base.r,base.a);
+  gl.drawArrays(gl.TRIANGLES,0,3);
+}
+
+// ===== ô tìm kiếm thật, đặt đè lên viên kính =====
+const qi=document.getElementById('q');
+qi.addEventListener('input',()=>{Q=qi.value;SC[1].y=0;SC[1].vy=0;SC[1].max=searchMax();pdirty[1]=true;dirty=true;});
+qi.addEventListener('keydown',e=>{if(e.key==='Enter')qi.blur();});
+function placeSearch(){
+  const on=Math.abs(f-1)<.02;
+  if(!on){if(qi.style.display==='block'){qi.blur();qi.style.display='none';}return;}
+  qi.style.display='block';qi.style.left=(SRCH.cx-SRCH.hw+48)+'px';qi.style.top=(SRCH.cy-20)+'px';qi.style.width=(SRCH.hw*2-62)+'px';
+}
+
+// ===== vòng lặp =====
+let last=performance.now();
+const at=(o,k,t,e)=>Math.abs(o[k]-t)>e||Math.abs(o['v'+k])>e*10;
+function stepScroll(sc,dt){
+  if(sc.y<0||sc.y>sc.max){const tg=sc.y<0?0:sc.max;spring(sc,'y',tg,dt,.34,1);
+    if(Math.abs(sc.y-tg)<.05&&Math.abs(sc.vy)<1){sc.y=tg;sc.vy=0;}}
+  else if(sc.vy!==0){sc.y+=sc.vy*dt;sc.vy*=Math.pow(.95,dt*60);if(Math.abs(sc.vy)<4)sc.vy=0;}  // quán tính friction .95/frame
+}
+function frame(now){
+  requestAnimationFrame(frame);
+  const raw=Math.min((now-last)/1000,.1),dt=Math.min(raw,1/30);last=now;
+  if(cfg.anim)animT+=dt;
+  const dg=drag==='bar'||drag==='swipe';
+  const resp=.35/cfg.spd;
+  spring(pill,'x',tgt0,dt,dg?.07:resp,dg?.9:.7);   // kéo: bám sát ngón tay; thả: spring chuyển màn
+  spring(pill,'p',tp0,dt,.28,.75);
+  spring(L1,'x',tgt1.x,dt);spring(L1,'y',tgt1.y,dt);spring(L1,'p',tp1,dt);
+  for(let i=0;i<3;i++){spring(kn[i],'x',tog[i]?1:0,dt,.34,.58);spring(kp[i],'p',kpT[i],dt,.2,.8);}
+  spring(lo,'p',loT,dt,.2,.8);
+  for(const i of[1,2])if(!(drag==='scroll'&&gPage===i))stepScroll(SC[i],dt);
+  // f tính trực tiếp từ vị trí viên chọn L0 (pill): 1:1 với bar
+  f=clamp((pill.x-tabX(0))/bar.iw,0,3);
+  const si=clamp(Math.floor((pill.x-bar.x0)/bar.iw),0,NT-1);
+  if(si!==sel){sel=si;drawIcons();if(navigator.vibrate){try{navigator.vibrate(8);}catch(_){}}}   // haptic mỗi lần qua ranh giới tab
+  const ks=1-Math.pow(.75,dt*60);for(let i=0;i<NT;i++)selW[i]+=((i===sel?1:0)-selW[i])*ks;
+  placeSearch();
+  // animation thẻ: bắt đầu lần đầu trang hiện ra, chỉ chạy 1 lần
+  let animOn=false;
+  for(const i of[1,2]){const a=ANIM[i];
+    if(a.t0==null&&Math.abs(i-f)<1){a.t0=now;pdirty[i]=true;}
+    if(a.t0!=null&&!a.done&&cfg.cardAnim){
+      if(now-a.t0>(i===1?6:5)*40+520)a.done=true;
+      if(Math.abs(i-f)<1){animOn=true;pdirty[i]=true;}
+    }
+    if(SC[i].y!==lastSc[i]){lastSc[i]=SC[i].y;pdirty[i]=true;}}
+  // chỉ vẽ lại canvas trang khi resize / cuộn / animation thẻ (và chỉ trang đang hiện)
+  let upd=false;
+  for(let i=0;i<4;i++)if(pdirty[i]&&Math.abs(i-f)<1){drawPageN(i,now);pdirty[i]=false;upd=true;}
+  const moving=at(pill,'x',tgt0,.05)||at(pill,'p',tp0,.002)||at(L1,'x',tgt1.x,.05)||at(L1,'y',tgt1.y,.05)||at(L1,'p',tp1,.002)||
+    kn.some((k,i)=>at(k,'x',tog[i]?1:0,.002))||kp.some((k,i)=>at(k,'p',kpT[i],.002))||at(lo,'p',loT,.002)||
+    SC[1].vy!==0||SC[2].vy!==0||SC[1].y<0||SC[1].y>SC[1].max||SC[2].y<0||SC[2].y>SC[2].max||drag==='scroll'||animOn;
+  if(!(cfg.anim||moving||dirty||upd||adaptBusy()))return;
+  dirty=false;draw(animT,dt);
+}
+
+// ===== cử chỉ =====
+let drag=null,permAsked=false,gPage=0;
+const G={x0:0,y0:0,sx:0,sy:0,startF:0,scY0:0,lastY:0,lastT:0,vy:0,hit:-1,hitKind:'',settled:false};
+const clampX=x=>clamp(x,tabX(0),tabX(NT-1));
+function askOrient(){
+  if(permAsked)return;permAsked=true;
+  if(window.DeviceOrientationEvent&&DeviceOrientationEvent.requestPermission)DeviceOrientationEvent.requestPermission().catch(()=>{});
+}
+addEventListener('deviceorientation',e=>{
+  const g=Math.max(-30,Math.min(30,e.gamma||0)),b=Math.max(-30,Math.min(30,(e.beta||0)-45));
+  const nt=g*.7-b*.3;if(Math.abs(nt-tilt)>.3){tilt=nt;dirty=true;}
+});
+function hitHome(x,y){
+  if(Math.abs(x-L1.x)<L1.rw+14&&Math.abs(y-L1.y)<L1.rh+14)return true;
+  return DR.some(d=>Math.abs(x-d[0])<d[2]+14&&Math.abs(y-d[1])<d[3]+14);}
+function hitProfile(x,y){
+  const lg=PR.logout;
+  if(Math.abs(x-lg.cx)<lg.hw+8&&Math.abs(y-lg.cy)<lg.hh+8)return['out',0];
+  for(let i=0;i<3;i++){const k=PR.trk[i];if(Math.abs(y-k.cy)<k.row/2&&x>12&&x<W-12)return['tog',i];}
+  return null;}
+function releasePress(){kpT[0]=kpT[1]=kpT[2]=0;loT=0;}
+function swipeTarget(x){tgt0=tabX(0)+clamp(G.startF-(x-G.sx)/W,0,3)*bar.iw;}
+// thả tay: bắn spring về tab gần nhất, chiều theo vận tốc (vuốt nhanh thì sang tab kế dù chưa qua nửa)
+function settle(){
+  const v=pill.vx/bar.iw;let d=Math.round(f);
+  if(v>1.5)d=Math.floor(f+1e-3)+1;else if(v<-1.5)d=Math.ceil(f-1e-3)-1;
+  dest=clamp(d,0,NT-1);tgt0=tabX(dest);tp0=0;}
+cv.addEventListener('pointerdown',e=>{
+  askOrient();qi.blur();cv.setPointerCapture(e.pointerId);
+  const x=e.clientX,y=e.clientY;
+  const inBar=Math.abs(x-bar.cx)<=bar.hw+14&&Math.abs(y-bar.cy)<=bar.hh+16;
+  G.x0=x;G.y0=y;G.hit=-1;G.hitKind='';
+  if(inBar){
+    tp0=1;
+    if(Math.abs(x-pill.x)<bar.iw/2+8){drag='bar';tgt0=clampX(x);}
+    else{drag='tap';const i=clamp(Math.floor((x-bar.x0)/bar.iw),0,NT-1);dest=i;tgt0=tabX(i);}   // chạm tab: trượt spring tới đó
+    return;}
+  gPage=Math.round(f);G.settled=Math.abs(f-gPage)<.03;
+  if(G.settled&&gPage===0&&hitHome(x,y)){drag='drop';tgt1.x=x;tgt1.y=y;tp1=1;return;}   // chạm trúng kính: kéo kính
+  drag='pend';
+  if(G.settled&&gPage===3){const h=hitProfile(x,y);if(h){G.hitKind=h[0];G.hit=h[1];if(h[0]==='tog')kpT[h[1]]=1;else loT=1;}}
+});
+cv.addEventListener('pointermove',e=>{
+  if(!drag)return;const x=e.clientX,y=e.clientY;
+  if(drag==='bar')tgt0=clampX(x);
+  else if(drag==='tap'){if(Math.abs(x-G.x0)>8){drag='bar';tgt0=clampX(x);}}
+  else if(drag==='drop'){tgt1.x=x;tgt1.y=y;}
+  else if(drag==='swipe')swipeTarget(x);
+  else if(drag==='scroll'){
+    const sc=SC[gPage];let ny=G.scY0-(y-G.sy);
+    if(ny<0)ny*=.4;else if(ny>sc.max)ny=sc.max+(ny-sc.max)*.4;    // rubber band hai đầu
+    const nw=performance.now(),dtm=Math.max(1,nw-G.lastT)/1000;
+    G.vy=G.vy*.6+(-(y-G.lastY)/dtm)*.4;G.lastY=y;G.lastT=nw;
+    sc.y=ny;sc.vy=0;
+  }
+  else if(drag==='pend'){
+    const dx=x-G.x0,dy=y-G.y0,ax=Math.abs(dx),ay=Math.abs(dy);
+    if(ax>10&&ax>ay){                                  // vuốt ngang: đổi màn
+      releasePress();G.hit=-1;
+      if(cfg.swipe){drag='swipe';G.sx=x;G.startF=f;tp0=1;swipeTarget(x);}else drag='none';
+    }else if(ay>10&&ay>ax){                            // vuốt dọc: cuộn nội dung (Tìm/Thích)
+      releasePress();G.hit=-1;
+      if(G.settled&&(gPage===1||gPage===2)){drag='scroll';const sc=SC[gPage];G.sy=y;G.scY0=sc.y;sc.vy=0;G.lastY=y;G.lastT=performance.now();G.vy=0;}
+      else drag='none';
+    }
+  }
+});
+function end(){
+  if(drag==='bar'||drag==='swipe')settle();
+  else if(drag==='tap')tp0=0;
+  else if(drag==='drop')tp1=0;
+  else if(drag==='scroll'){const sc=SC[gPage];sc.vy=performance.now()-G.lastT>90?0:clamp(G.vy,-5000,5000);}
+  else if(drag==='pend'&&G.hit>=0){
+    if(G.hitKind==='tog')tog[G.hit]=!tog[G.hit];
+    else if(navigator.vibrate){try{navigator.vibrate(8);}catch(_){}}
+  }
+  releasePress();drag=null;dirty=true;
+}
+cv.addEventListener('pointerup',end);cv.addEventListener('pointercancel',end);
+const onRs=()=>{layout();pill.x=tgt0=tabX(dest);pill.vx=0;drawIcons();};
+addEventListener('resize',onRs);if(window.visualViewport)visualViewport.addEventListener('resize',onRs);
+
+// ===== bảng tùy chỉnh =====
+const panel=document.getElementById('panel'),inputs={},outs={},checks={};
+const show=(k,v)=>outs[k].textContent=(+v).toFixed(ALLDEFS.find(d=>d[0]===k)[4]<1?2:0);
+function addSliders(list){list.forEach(([k,label,min,max,step])=>{
+  const row=document.createElement('label');
+  row.innerHTML='<span>'+label+'</span><output></output><input type="range" min="'+min+'" max="'+max+'" step="'+step+'">';
+  const inp=row.querySelector('input');outs[k]=row.querySelector('output');inputs[k]=inp;
+  inp.addEventListener('input',()=>{cfg[k]=+inp.value;show(k,inp.value);dirty=true;});
+  panel.appendChild(row);
+});}
+addSliders(DEFS);
+const h4=document.createElement('h4');h4.textContent='Tab bar';panel.appendChild(h4);
+addSliders(DEFS_BAR);
+const h5=document.createElement('h4');h5.textContent='Chuyển màn';panel.appendChild(h5);
+addSliders(DEFS_NAV);
+const accRow=document.createElement('label');accRow.innerHTML='<span>Màu accent (tab chọn / lens)</span><input type="color">';
+const accIn=accRow.querySelector('input');accIn.addEventListener('input',()=>{cfg.accent=accIn.value;dirty=true;});panel.appendChild(accRow);
+function addCheck(text,key){const r=document.createElement('label');r.innerHTML='<span>'+text+'</span><input type="checkbox">';
+  const c=r.querySelector('input');c.addEventListener('change',()=>{cfg[key]=c.checked;dirty=true;pdirty.fill(true);});panel.appendChild(r);checks[key]=c;return c;}
+addCheck('Nền động','anim');addCheck('Dùng ảnh nền','wall');
+addCheck('Vuốt ngang trên nội dung để đổi màn','swipe');addCheck('Animation thẻ (Tìm/Thích)','cardAnim');
+const wc=checks.wall;
+const fr_=document.createElement('label');fr_.innerHTML='<span>Ảnh nền / UI</span><input type="file" accept="image/*">';
+fr_.querySelector('input').addEventListener('change',e=>{
+  const f_=e.target.files[0];if(!f_)return;const im=new Image();
+  im.onload=()=>{upload(2,texW,im,false);wallA=im.width/im.height;cfg.wall=true;wc.checked=true;dirty=true;};
+  im.src=URL.createObjectURL(f_);
+});
+panel.appendChild(fr_);
+const rb=document.createElement('button');rb.textContent='Đặt lại mặc định';
+rb.onclick=()=>{Object.assign(cfg,DEF);sync();layout();};panel.appendChild(rb);
+function sync(){ALLDEFS.forEach(([k])=>{inputs[k].value=cfg[k];show(k,cfg[k]);});accIn.value=cfg.accent;
+  for(const k in checks)checks[k].checked=!!cfg[k];}
+document.getElementById('gear').onclick=()=>{askOrient();panel.style.display=panel.style.display==='block'?'none':'block';};
+
+sync();layout();
+tgt0=pill.x=tabX(0);L1.x=tgt1.x=W/2;L1.y=tgt1.y=H*.64;
+requestAnimationFrame(frame);
+window.__lg={get f(){return f;},get sel(){return sel;},SC,tog};
+</script><style>
+.lg{border:1px solid rgba(255,255,255,.22);background:linear-gradient(145deg,rgba(255,255,255,.28),rgba(255,255,255,.08) 45%,rgba(255,255,255,.16));box-shadow:inset 1px 1px 1px rgba(255,255,255,.6),inset -1px -1px 1px rgba(255,255,255,.3),0 10px 30px rgba(0,0,0,.2);color:#fff}
+.blur{-webkit-backdrop-filter:blur(16px) saturate(1.8);backdrop-filter:blur(16px) saturate(1.8)}
+#bell{position:fixed;top:14px;right:128px;width:42px;height:42px;border-radius:50%;font-size:18px;z-index:2}
+#edge{position:fixed;top:0;left:0;right:0;height:calc(44px + env(safe-area-inset-top));touch-action:none;z-index:1}
+#gear{z-index:2}#panel{z-index:3}
+#nt{position:fixed;z-index:6;left:10px;right:10px;max-width:400px;margin:auto;top:calc(10px + env(safe-area-inset-top));display:flex;gap:12px;align-items:center;padding:13px 15px;border-radius:26px;transform:translateY(-200%);visibility:hidden;transition:transform .45s cubic-bezier(.2,1.25,.4,1),visibility .45s;touch-action:none;font-size:14px;text-shadow:0 1px 4px rgba(0,0,0,.4)}
+#nt.on{transform:none;visibility:visible}
+#nt i{flex:none;width:40px;height:40px;border-radius:11px;background:linear-gradient(135deg,#7b5cff,#00c6ff);display:grid;place-items:center;font-style:normal}
+#nt small{margin-left:auto;align-self:flex-start;opacity:.75}
+#cc{position:fixed;inset:0;z-index:5;background:rgba(10,16,35,.35);transform:translateY(-100%);visibility:hidden;transition:transform .35s,visibility .35s;touch-action:none;padding:calc(56px + env(safe-area-inset-top)) 20px 20px;overflow:hidden}
+#cc.on{transform:none;visibility:visible}
+#grid{display:grid;grid-template-columns:repeat(4,1fr);grid-auto-rows:min(72px,10vh);gap:12px;max-width:340px;margin:auto}
+#grid button{border-radius:24px;font:600 12px system-ui;line-height:1.5}
+#grid button.act{background:#0a84ff}
+.sl{grid-column:span 2;grid-row:span 2;border-radius:28px;position:relative;overflow:hidden;touch-action:none}
+.sl b{position:absolute;left:0;right:0;bottom:0;background:rgba(255,255,255,.85)}
+.sl span{position:absolute;bottom:12px;width:100%;text-align:center;font:600 13px system-ui;color:#234}
+#dim{position:fixed;inset:0;background:#000;opacity:0;pointer-events:none;z-index:9}
+</style>
+<div id="edge"></div><button id="bell" class="lg blur" aria-label="Thử thông báo">🔔</button>
+<div id="nt" class="lg blur" role="status"><i>💬</i><div><b>Minh Anh</b><br>Tối nay đi cà phê không?</div><small>bây giờ</small></div>
+<div id="cc" class="blur"><div id="grid"></div></div><div id="dim"></div>
+<script>
+const $=i=>document.getElementById(i),cc=$('cc'),nt=$('nt'),grid=$('grid');
+let vol=.6,ntT=0,ac=null,y0=null;
+function openCC(v){cc.style.transform=cc.style.transition=cc.style.visibility='';cc.classList.toggle('on',v);if(v){document.activeElement.blur();$('panel').style.display='none';}}
+[['✈️','Máy bay',0],['📶','Di động',1],['🛜','Wi-Fi',1],['ᛒ','Bluetooth',1],['🔦','Đèn pin',0],['🌙','Tập trung',0],['🔄','Khoá xoay',0],['⏱️','Hẹn giờ',0]].forEach(([i,n,on])=>{
+  const b=document.createElement('button');b.className='lg'+(on?' act':'');b.innerHTML=i+'<br>'+n;b.setAttribute('aria-pressed',!!on);
+  b.onclick=()=>b.setAttribute('aria-pressed',b.classList.toggle('act'));grid.appendChild(b);});
+function slider(name,v,fn){const d=document.createElement('div');d.className='sl lg';d.innerHTML='<b></b><span>'+name+'</span>';grid.appendChild(d);
+  const set=v=>{v=Math.min(1,Math.max(0,v));d.firstChild.style.height=v*100+'%';fn(v);};set(v);
+  const mv=e=>{const r=d.getBoundingClientRect();set((r.bottom-e.clientY)/r.height);};
+  d.onpointerdown=e=>{d.setPointerCapture(e.pointerId);mv(e);};d.onpointermove=e=>{if(d.hasPointerCapture(e.pointerId))mv(e);};}
+slider('Độ sáng',1,v=>$('dim').style.opacity=(1-v)*.7);
+slider('Âm lượng',vol,v=>vol=v);
+// vuốt xuống từ mép trên: bảng đi theo ngón tay
+const edge=$('edge');
+edge.onpointerdown=e=>{y0=e.clientY;edge.setPointerCapture(e.pointerId);};
+edge.onpointermove=e=>{if(y0==null)return;const d=Math.max(0,e.clientY-y0);cc.style.transition='none';cc.style.visibility='visible';cc.style.transform='translateY('+Math.min(0,d*2.5-innerHeight)+'px)';};
+edge.onpointerup=edge.onpointercancel=e=>{if(y0!=null)openCC(e.clientY-y0>60);y0=null;};
+// vuốt lên hoặc chạm vùng trống để đóng
+let cy=null;
+cc.onpointerdown=e=>{cy=e.target===cc||e.target===grid?e.clientY:null;};
+cc.onpointerup=e=>{if(cy!=null&&e.clientY-cy<10)openCC(false);cy=null;};
+addEventListener('keydown',e=>{if(e.key==='Escape')openCC(false);});
+function beep(){if(!tog[1]||!vol)return;const A=window.AudioContext||window.webkitAudioContext;if(!A)return;
+  ac=ac||new A();ac.resume();const o=ac.createOscillator(),g=ac.createGain(),t=ac.currentTime;
+  o.frequency.setValueAtTime(880,t);o.frequency.setValueAtTime(1320,t+.12);g.gain.setValueAtTime(vol*.2,t);g.gain.exponentialRampToValueAtTime(.001,t+.4);
+  o.connect(g).connect(ac.destination);o.start(t);o.stop(t+.4);}
+function hide(){nt.classList.remove('on');}
+$('bell').onclick=()=>{clearTimeout(ntT);
+  const m=nt.querySelector('div');m.innerHTML=tog[0]?'<b>Minh Anh</b><br>Tối nay đi cà phê không?':'<b>Thông báo đang tắt</b><br>Bật lại trong trang Hồ sơ';
+  nt.classList.add('on');if(tog[0])beep();ntT=setTimeout(hide,4000);};
+let ny=null;
+nt.onpointerdown=e=>{ny=e.clientY;nt.setPointerCapture(e.pointerId);};
+nt.onpointerup=e=>{if(ny!=null&&e.clientY-ny<10)hide();ny=null;};
+</script></body></html>
